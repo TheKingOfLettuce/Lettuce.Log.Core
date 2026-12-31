@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace Lettuce.Log.Core {
     /// <summary>
@@ -11,23 +12,39 @@ namespace Lettuce.Log.Core {
         /// </summary>
         public LogEventLevel CurrentLevel => _currentLevel;
 
+        // padded level names, indexed by level (the enum values run from 0 with no gaps)
+        private static readonly string[] _levelNames =
+            Array.ConvertAll((LogEventLevel[])Enum.GetValues(typeof(LogEventLevel)), PadLevel);
+
         // copy-on-write arrays: writers swap in a new array under _writeLock,
         // readers (logging) grab the current array without locking and never see it change
         private volatile ILogDestination[] _destinations = Array.Empty<ILogDestination>();
-        private volatile ILogFormatter[] _formatters = Array.Empty<ILogFormatter>();
+        // the template, already split into literal text and the keys to fill in
+        private volatile Segment[] _segments;
         private readonly object _writeLock = new object();
-        private readonly string _template;
         private volatile LogEventLevel _currentLevel;
 
         private volatile bool _disposed;
+
+        /// <summary>
+        /// Raised when an <see cref="ILogDestination"/> throws while logging or disposing, the exception is otherwise ignored <br/>
+        /// Runs on the thread that was logging, avoid logging back to this logger from here as the destination may fail again
+        /// </summary>
+        public event Action<ILogDestination, Exception>? DestinationError;
 
         /// <summary>
         /// Takes in a template for how log messages should be formatted
         /// </summary>
         /// <param name="template">the template to use for log formats</param>
         /// <param name="startingLevel">the starting <see cref="LogEventLevel"/> of this logger, defaults to <see cref="LogEventLevel.INFORMATION"/></param>
+        /// <exception cref="ArgumentNullException">throws if the template is null</exception>
         public Logger(string template, LogEventLevel startingLevel = LogEventLevel.INFORMATION) {
-            _template = template;
+            if (template == null)
+                throw new ArgumentNullException(nameof(template));
+
+            Segment[] segments = { new Segment(SegmentKind.Literal, template) };
+            segments = SplitLiterals(segments, "{Message}", new Segment(SegmentKind.Message));
+            _segments = SplitLiterals(segments, "{Level}", new Segment(SegmentKind.Level));
             _currentLevel = startingLevel;
         }
 
@@ -35,7 +52,11 @@ namespace Lettuce.Log.Core {
         /// Adds a <see cref="ILogDestination"/> to the list of places the log message goes
         /// </summary>
         /// <param name="destination">the place for logs to go</param>
+        /// <exception cref="ArgumentNullException">throws if the destination is null</exception>
         public void AddDestination(ILogDestination destination) {
+            if (destination == null)
+                throw new ArgumentNullException(nameof(destination));
+
             lock (_writeLock) {
                 if (_disposed)
                     throw new ObjectDisposedException("Logger has been disposed");
@@ -44,14 +65,20 @@ namespace Lettuce.Log.Core {
         }
 
         /// <summary>
-        /// Adds a <see cref="ILogFormatter"/> to the list of formats
+        /// Adds a <see cref="ILogFormatter"/> to the list of formats <br/>
+        /// The <see cref="ILogFormatter.FormatKey"/> is read once, when the formatter is added
         /// </summary>
         /// <param name="formatter">the log formatter to add</param>
+        /// <exception cref="ArgumentNullException">throws if the formatter is null</exception>
+        /// <exception cref="ArgumentException">throws if the formatter has a null or empty <see cref="ILogFormatter.FormatKey"/></exception>
         public void AddFormatter(ILogFormatter formatter) {
+            if (formatter == null)
+                throw new ArgumentNullException(nameof(formatter));
+
             lock (_writeLock) {
                 if (_disposed)
                     throw new ObjectDisposedException("Logger has been disposed");
-                _formatters = Append(_formatters, formatter);
+                _segments = SplitLiterals(_segments, formatter);
             }
         }
 
@@ -117,46 +144,140 @@ namespace Lettuce.Log.Core {
             => LogMessage(LogEventLevel.FATAL, message, dynamicFormats);
 
         /// <summary>
-        /// Logs a message with context info and a given <see cref="LogEventLevel"/>
+        /// Logs a message with context info and a given <see cref="LogEventLevel"/> <br/>
+        /// Does nothing if the logger has been disposed
         /// </summary>
         /// <param name="level">the logging level</param>
         /// <param name="message">the message to log</param>
         /// <param name="dynamicFormats">(optional) the list of <see cref="ILogFormatter"/> to use for log message formatting that are not a part of the logger</param>
         public void LogMessage(LogEventLevel level, string message, ILogFormatter[]? dynamicFormats = null) {
-            if (_disposed)
-                throw new ObjectDisposedException("Logger has been disposed");
+            if (_disposed || _currentLevel > level) {
+                return;
+            }
 
-            if (_currentLevel > level) {
+            ILogDestination[] destinations = _destinations;
+            if (destinations.Length == 0) {
                 return;
             }
 
             string logMessage = FormatMessage(level, message, dynamicFormats);
 
-            foreach(ILogDestination destination in _destinations) {
-                destination.LogMessage(logMessage, level);
+            foreach (ILogDestination destination in destinations) {
+                try {
+                    destination.LogMessage(logMessage, level);
+                }
+                catch (Exception e) {
+                    ReportError(destination, e);
+                }
             }
         }
 
-        private string FormatMessage(LogEventLevel level, string message, ILogFormatter[]? dynamicFormats = null) {
-            const string MESSAGE_KEY = "{Message}";
-            const string LEVEL_KEY = "{Level}";
-            
-            string toReturn = _template;
-
-            toReturn = toReturn.Replace(MESSAGE_KEY, message);
-            toReturn = toReturn.Replace(LEVEL_KEY, level.ToString().PadLeft(11));
-            foreach (ILogFormatter formatter in _formatters) {
-                toReturn = toReturn.Replace(formatter.FormatKey, formatter.GetFormat());
+        private void ReportError(ILogDestination destination, Exception exception) {
+            try {
+                DestinationError?.Invoke(destination, exception);
             }
+            catch {
+                // a broken error handler should not break logging either
+            }
+        }
+
+        private string FormatMessage(LogEventLevel level, string message, ILogFormatter[]? dynamicFormats) {
+            Segment[] segments = _segments;
             if (dynamicFormats != null) {
-                foreach(ILogFormatter formatter in dynamicFormats) {
-                    toReturn = toReturn.Replace(formatter.FormatKey, formatter.GetFormat());
+                foreach (ILogFormatter formatter in dynamicFormats) {
+                    segments = SplitLiterals(segments, formatter);
                 }
             }
 
-            return toReturn;
+            string?[] parts = new string?[segments.Length];
+            for (int i = 0; i < segments.Length; i++) {
+                parts[i] = segments[i].Kind switch {
+                    SegmentKind.Message => message,
+                    SegmentKind.Level => GetLevelName(level),
+                    SegmentKind.Formatter => GetFormat(segments, parts, i),
+                    _ => segments[i].Text
+                };
+            }
+
+            return string.Concat(parts);
         }
 
+        private static string PadLevel(LogEventLevel level) => level.ToString().PadLeft(11);
+
+        // falls back for values outside of the enum, such as (LogEventLevel)42
+        private static string GetLevelName(LogEventLevel level)
+            => (int)level < _levelNames.Length ? _levelNames[(int)level] : PadLevel(level);
+
+        // a key can be in the template more than once, reuse the value so every spot in a message matches
+        private static string? GetFormat(Segment[] segments, string?[] parts, int index) {
+            ILogFormatter formatter = segments[index].Formatter!;
+            for (int i = 0; i < index; i++) {
+                if (ReferenceEquals(segments[i].Formatter, formatter)) {
+                    return parts[i];
+                }
+            }
+
+            return formatter.GetFormat();
+        }
+
+        private static Segment[] SplitLiterals(Segment[] segments, ILogFormatter formatter)
+            => SplitLiterals(segments, formatter.FormatKey, new Segment(SegmentKind.Formatter, null, formatter));
+
+        // replaces each occurrence of the key in the literal text with the given segment
+        // returns the same array if the key is not found
+        private static Segment[] SplitLiterals(Segment[] segments, string key, Segment replacement) {
+            if (string.IsNullOrEmpty(key))
+                throw new ArgumentException("Format key cannot be null or empty", nameof(key));
+
+            List<Segment>? result = null;
+            for (int i = 0; i < segments.Length; i++) {
+                Segment segment = segments[i];
+                int start = 0;
+                int found;
+                while (segment.Text != null && (found = segment.Text.IndexOf(key, start, StringComparison.Ordinal)) >= 0) {
+                    if (result == null) {
+                        result = new List<Segment>();
+                        for (int j = 0; j < i; j++) {
+                            result.Add(segments[j]);
+                        }
+                    }
+
+                    if (found > start) {
+                        result.Add(new Segment(SegmentKind.Literal, segment.Text.Substring(start, found - start)));
+                    }
+                    result.Add(replacement);
+                    start = found + key.Length;
+                }
+
+                if (start == 0) {
+                    result?.Add(segment);
+                }
+                else if (start < segment.Text!.Length) {
+                    result!.Add(new Segment(SegmentKind.Literal, segment.Text.Substring(start)));
+                }
+            }
+
+            return result?.ToArray() ?? segments;
+        }
+
+        private enum SegmentKind {
+            Literal,
+            Message,
+            Level,
+            Formatter
+        }
+
+        private readonly struct Segment {
+            public readonly SegmentKind Kind;
+            public readonly string? Text;
+            public readonly ILogFormatter? Formatter;
+
+            public Segment(SegmentKind kind, string? text = null, ILogFormatter? formatter = null) {
+                Kind = kind;
+                Text = text;
+                Formatter = formatter;
+            }
+        }
         /// <summary>
         /// Disposes of the logger by disposing of any <see cref="ILogDestination"/>
         /// </summary>
@@ -173,7 +294,12 @@ namespace Lettuce.Log.Core {
 
             foreach (ILogDestination destination in destinations) {
                 if (destination is IDisposable disposable) {
-                    disposable.Dispose();
+                    try {
+                        disposable.Dispose();
+                    }
+                    catch (Exception e) {
+                        ReportError(destination, e);
+                    }
                 }
             }
         }
