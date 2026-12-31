@@ -41,6 +41,8 @@ By default, `Logger` has the following formatters that get run for each log:
 | `{Message}`| The log message |
 | `{Level}` | The logging level of the message |
 
+Keys are only filled in where they appear in the template, a key inside of a log message is left as is.
+
 
 ### ILogDestination
 
@@ -48,3 +50,9 @@ These object take formatted log messages and logs them somewhere. How they get l
 
 - [Lettuce.Log.Console](https://github.com/TheKingOfLettuce/Lettuce.Log.Console)
 - [Lettuce.Log.File](https://github.com/TheKingOfLettuce/Lettuce.Log.File)
+
+If a destination throws, the other destinations still get the message and your app keeps running. Subscribe to `DestinationError` to find out about it:
+
+```csharp
+logger.DestinationError += (destination, exception) => Console.Error.WriteLine(exception);
+```
