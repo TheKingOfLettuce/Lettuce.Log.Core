@@ -13,7 +13,7 @@ jobs:
     with:
       dotnet-version: 10.0.x
       project-path: Lettuce.Log.Core/Lettuce.Log.Core.csproj
-  # Trusted Publishing: the nuget.org policy must point at this file (Workflow File: Package.yml)
+  # Trusted Publishing: the nuget.org policy must point at this file
   publish:
     needs: package
     runs-on: ubuntu-latest
