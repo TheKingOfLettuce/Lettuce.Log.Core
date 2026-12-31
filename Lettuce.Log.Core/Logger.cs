@@ -21,6 +21,8 @@ namespace Lettuce.Log.Core {
         private volatile ILogDestination[] _destinations = Array.Empty<ILogDestination>();
         // the template, already split into literal text and the keys to fill in
         private volatile Segment[] _segments;
+        // the last split made for dynamic formatters, null until one is used
+        private volatile DynamicLayout? _dynamicLayout;
         private readonly object _writeLock = new object();
         private volatile LogEventLevel _currentLevel;
 
@@ -183,10 +185,8 @@ namespace Lettuce.Log.Core {
 
         private string FormatMessage(LogEventLevel level, string message, ILogFormatter[]? dynamicFormats) {
             Segment[] segments = _segments;
-            if (dynamicFormats != null) {
-                foreach (ILogFormatter formatter in dynamicFormats) {
-                    segments = SplitLiterals(segments, formatter);
-                }
+            if (dynamicFormats != null && dynamicFormats.Length > 0) {
+                segments = GetDynamicSegments(segments, dynamicFormats);
             }
 
             string?[] parts = new string?[segments.Length];
@@ -195,11 +195,41 @@ namespace Lettuce.Log.Core {
                     SegmentKind.Message => message,
                     SegmentKind.Level => GetLevelName(level),
                     SegmentKind.Formatter => GetFormat(segments, parts, i),
+                    SegmentKind.Dynamic => GetDynamicFormat(segments, parts, i, dynamicFormats!),
                     _ => segments[i].Text
                 };
             }
 
             return string.Concat(parts);
+        }
+
+        // the split only depends on the template and the keys, so reuse the last one while those are the same
+        private Segment[] GetDynamicSegments(Segment[] source, ILogFormatter[] formatters) {
+            DynamicLayout? layout = _dynamicLayout;
+            if (layout != null && layout.Matches(source, formatters)) {
+                return layout.Segments;
+            }
+
+            string[] keys = new string[formatters.Length];
+            Segment[] segments = source;
+            for (int i = 0; i < keys.Length; i++) {
+                keys[i] = formatters[i].FormatKey;
+                segments = SplitLiterals(segments, keys[i], new Segment(SegmentKind.Dynamic, dynamicIndex: i));
+            }
+
+            _dynamicLayout = new DynamicLayout(source, keys, segments);
+            return segments;
+        }
+
+        private static string? GetDynamicFormat(Segment[] segments, string?[] parts, int index, ILogFormatter[] formatters) {
+            int dynamicIndex = segments[index].DynamicIndex;
+            for (int i = 0; i < index; i++) {
+                if (segments[i].Kind == SegmentKind.Dynamic && segments[i].DynamicIndex == dynamicIndex) {
+                    return parts[i];
+                }
+            }
+
+            return formatters[dynamicIndex].GetFormat();
         }
 
         private static string PadLevel(LogEventLevel level) => level.ToString().PadLeft(11);
@@ -264,15 +294,45 @@ namespace Lettuce.Log.Core {
             Literal,
             Message,
             Level,
-            Formatter
+            Formatter,
+            Dynamic
+        }
+
+        // immutable, so it can be shared between threads
+        private sealed class DynamicLayout {
+            public readonly Segment[] Segments;
+            private readonly Segment[] _source;
+            private readonly string[] _keys;
+
+            public DynamicLayout(Segment[] source, string[] keys, Segment[] segments) {
+                _source = source;
+                _keys = keys;
+                Segments = segments;
+            }
+
+            public bool Matches(Segment[] source, ILogFormatter[] formatters) {
+                if (!ReferenceEquals(_source, source) || _keys.Length != formatters.Length) {
+                    return false;
+                }
+
+                for (int i = 0; i < _keys.Length; i++) {
+                    if (_keys[i] != formatters[i].FormatKey) {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
         }
 
         private readonly struct Segment {
             public readonly SegmentKind Kind;
             public readonly string? Text;
             public readonly ILogFormatter? Formatter;
+            public readonly int DynamicIndex;
 
-            public Segment(SegmentKind kind, string? text = null, ILogFormatter? formatter = null) {
+            public Segment(SegmentKind kind, string? text = null, ILogFormatter? formatter = null, int dynamicIndex = -1) {
+                DynamicIndex = dynamicIndex;
                 Kind = kind;
                 Text = text;
                 Formatter = formatter;
