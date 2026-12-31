@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Lettuce.Log.Core.Tests/Lettuce.Log.Core.Tests.csproj" />
+  <Project Path="Lettuce.Log.Core/Lettuce.Log.Core.csproj" />
+</Solution>
