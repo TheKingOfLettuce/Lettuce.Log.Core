@@ -75,6 +75,16 @@ namespace Lettuce.Log.Core.Tests {
         }
 
         [Fact]
+        public void DuplicateKeys_DoNotReuseTheSplitOfDifferentKeys() {
+            (Logger logger, RecordingDestination destination) = CreateLogger("{A}/{B}");
+
+            logger.Info("x", Formats(("{A}", "a"), ("{B}", "b")));
+            logger.Info("x", Formats(("{A}", "first"), ("{A}", "second")));
+
+            Assert.Equal(new[] { "a/b", "first/{B}" }, destination.Messages);
+        }
+
+        [Fact]
         public void RepeatedKey_ReadsTheValueOncePerMessage() {
             (Logger logger, RecordingDestination destination) = CreateLogger("{Count} {Message} {Count}");
             ILogFormatter[] formats = { new FakeFormatter("{Count}", call => call.ToString()) };
